@@ -11,10 +11,11 @@ class MessageProtocol:
         raw_bytes = self.tp.receive()
         if not raw_bytes:
             return False
-        return Serializer.deserialize(raw_bytes)
+        return raw_bytes
 
     def send(self, msg: dict):
         """Метод для отправки сообщения"""
+
         try:
             raw_bytes = Serializer.serialize(msg)
             self.tp.send(raw_bytes)

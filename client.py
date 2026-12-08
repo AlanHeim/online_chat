@@ -1,18 +1,16 @@
+import json
 from typing import Callable
 from threading import Thread
 from websockets.sync.client import connect
-from network_core import MessageProtocol
+from websockets.exceptions import ConnectionClosed
 
 
 class ServerListener(Thread):
     """Контейнер, отвечающий ТОЛЬКО за фоновое чтение сообщений от сервера."""
 
-    def __init__(self, msg_protocol: MessageProtocol,
-                 on_message_cb: Callable,
-                 on_error_cb: Callable
-                 ):
+    def __init__(self, ws_conn, on_message_cb: Callable, on_error_cb: Callable):
         super().__init__()
-        self.messenger = msg_protocol
+        self.ws = ws_conn  # Работаем напрямую с сокетом
         self.on_message = on_message_cb
         self.on_error = on_error_cb
         self.daemon = True
@@ -20,12 +18,14 @@ class ServerListener(Thread):
     def run(self):
         try:
             while True:
-                msg = self.messenger.get()
-                if not msg:
-                    self.on_error("Соединение с сервером потеряно")
-                    break
+                # Читаем строку из сокета
+                raw_msg = self.ws.recv()
+                # Десериализуем строку в словарь
+                msg = json.loads(raw_msg)
                 self.on_message(msg)
 
+        except ConnectionClosed:
+            self.on_error("Соединение с сервером потеряно")
         except Exception as e:
             self.on_error(f"[!] Ошибка при получении данных: {e}")
 
@@ -37,27 +37,24 @@ class ChatClient:
 
     def __init__(self, on_message_cb: Callable, on_error_cb: Callable):
         self.username = None
-        # Формируем стандартный URL для протокола WebSocket
         self.ws_url = f"ws://{self.HOST}:{self.PORT}/"
         self.ws_conn = None
-        self.messenger: MessageProtocol | None = None
 
         self.on_message = on_message_cb
         self.on_error = on_error_cb
-
         self.is_connected = False
 
     def initial_connect(self, on_login_msg_cb: Callable) -> bool:
         """Попытка создать подключение (либо проверка, есть ли оно)"""
         try:
             if not self.is_connected:
-                # connect открывает TCP-канал, шлет HTTP Upgrade и включает маскирование фреймов
                 self.ws_conn = connect(self.ws_url)
-                self.messenger = MessageProtocol(self.ws_conn)
 
-                msg = self.messenger.get()
-                if msg:
-                    on_login_msg_cb(msg)
+                # Ждем приветственное сообщение от сервера (запрос имени)
+                raw_msg = self.ws_conn.recv()
+                msg = json.loads(raw_msg)
+
+                on_login_msg_cb(msg)
                 self.is_connected = True
             return True
         except Exception as e:
@@ -67,11 +64,12 @@ class ChatClient:
     def send_registration_name(self, username: str, on_login_msg_cb: Callable) -> bool:
         """Отправка имени на сервер для регистрации"""
         try:
-            self.messenger.send({"user": username})
-            msg = self.messenger.get()
-            if not msg:
-                self.on_error("[!] Соединение с сервером потеряно.")
-                return False
+            # Сериализуем и отправляем имя
+            self.ws_conn.send(json.dumps({"user": username}))
+
+            # Получаем ответ сервера (успешно/занято)
+            raw_msg = self.ws_conn.recv()
+            msg = json.loads(raw_msg)
 
             on_login_msg_cb(msg)
             if msg.get("status"):
@@ -79,26 +77,36 @@ class ChatClient:
                 return True
             else:
                 return False
+        except ConnectionClosed:
+            self.on_error("[!] Соединение с сервером потеряно.")
+            return False
         except Exception as e:
             self.on_error(f"Ошибка авторизации. Сбой при проверке имени: {e}")
             return False
 
     def start_listen_chat(self):
         """Запуск слушателя"""
-        listener = ServerListener(self.messenger, self.on_message, self.on_error)
+        # Передаем напрямую self.ws_conn
+        listener = ServerListener(self.ws_conn, self.on_message, self.on_error)
         listener.start()
 
     def send_message(self, text: str):
         """Отправка обычного сообщения в чат"""
-        if self.messenger and text.strip():
+        if self.ws_conn and text.strip():
             try:
                 msg = {"user": self.username, "text": text}
-                self.messenger.send(msg)
+                # Сериализуем перед отправкой
+                self.ws_conn.send(json.dumps(msg))
+            except ConnectionClosed:
+                self.on_error("Не удалось отправить сообщение: соединение разорвано")
             except Exception as e:
                 self.on_error(f"Не удалось отправить сообщение: {e}")
 
     def close(self):
-        """Корректное закрытие протокола."""
-        if self.messenger:
-            self.messenger.close()
+        """Корректное закрытие сокета."""
+        if self.ws_conn:
+            try:
+                self.ws_conn.close()
+            except Exception:
+                pass
             self.is_connected = False

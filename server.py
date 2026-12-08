@@ -1,6 +1,8 @@
 from threading import Thread, Lock
+import json
 from websockets.sync.server import serve
-from network_core import MessageProtocol
+
+from websockets.exceptions import ConnectionClosed
 
 
 class ClientHandler(Thread):
@@ -11,7 +13,7 @@ class ClientHandler(Thread):
         self.server = server
         self.addr = addr
         # Передаем готовое WebSocket-соединение в MessageProtocol
-        self.messenger = MessageProtocol(ws_conn)
+        self.ws = ws_conn
         self.daemon = True
         self.username: str | None = None
 
@@ -21,11 +23,8 @@ class ClientHandler(Thread):
         try:
             if self.registration():
                 while True:
-                    msg = self.messenger.get()
-                    if not msg:
-                        break
+                    msg = json.loads(self.ws.recv())
                     print(f"[{self.addr}] {msg['user']}: {msg['text']}")
-
                     self.server.broadcast(msg)
 
         except Exception as e:
@@ -39,27 +38,25 @@ class ClientHandler(Thread):
     def registration(self) -> bool:
         """Заполняет поле username и вносит себя в список пользователей на сервере."""
         try:
-            self.messenger.send({
+            self.send({
                 "user": "Server",
                 "text": "Регистрация. Пожалуйста, введите имя:",
                 "status": None
             })
             while True:
-                msg = self.messenger.get()
-                if not msg:
-                    return False
+                msg = json.loads(self.ws.recv())
                 username = msg["user"]
                 if username:
                     if self.server.add_user(username, self):
                         self.username = username
-                        self.messenger.send({
+                        self.send({
                             "user": "Server",
                             "text": "Регистрация успешно пройдена",
                             "status": True
                         })
                         return True
                     else:
-                        self.messenger.send({
+                        self.send({
                             "user": "Server",
                             "text": "Данное имя уже занято. Попробуйте другое",
                             "status": False
@@ -67,9 +64,16 @@ class ClientHandler(Thread):
         except Exception:
             return False
 
+    def send(self, msg: dict):
+        """обёртка для отправки"""
+        try:
+            self.ws.send(json.dumps(msg))
+        except ConnectionClosed as e:
+            print(f"Ошибка при отправке: {e}")
+
     def close_connection(self):
         try:
-            self.messenger.close()
+            self.ws.close()
         except Exception:
             pass
 
@@ -115,7 +119,7 @@ class ChatServer:
         """Метод для рассылки всем подключенным клиентам."""
         with self.client_lock:
             for username in tuple(self.clients):
-                self.clients[username].messenger.send(message_dict)
+                self.clients[username].send(message_dict)
 
 
 if __name__ == "__main__":
